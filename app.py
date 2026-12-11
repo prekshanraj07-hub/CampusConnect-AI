@@ -7,14 +7,20 @@ from assistant import answer, PROMPTS
 from seed_data import seed
 load_dotenv()
 st.set_page_config(page_title='CampusConnect AI',page_icon='🎓',layout='wide')
-st.markdown('''<style>.block-container{max-width:1150px;padding-top:2rem} [data-testid="stMetric"]{background:white;border:1px solid #e6e2f4;padding:18px;border-radius:18px} .hero{background:linear-gradient(115deg,#252544,#6452b8);color:white;padding:32px;border-radius:24px;margin-bottom:24px}.hero h1{color:white;margin:0}.hero p{color:#e8e3ff;margin:8px 0 0} [data-testid="stSidebar"]{border-right:1px solid #ddd8ef} .stButton button{border-radius:12px} </style>''',unsafe_allow_html=True)
-if not db.DB.exists(): seed()
-else: db.init()
+st.markdown('''<style>.block-container{max-width:1150px;padding-top:2rem} [data-testid="stMetric"]{background:white;border:1px solid #e6e2f4;padding:18px;border-radius:18px} .hero{background:linear-gradient(115deg,#252544,#6452b8);color:white;padding:32px;border-radius:24px;margin-bottom:24px}.hero h1{color:white;margin:0}.hero p{color:#e8e3ff;margin:8px 0 0} [data-testid="stSidebar"]{border-right:1px solid #ddd8ef} .stButton button{border-radius:12px;border-color:#dcd4f4} .stButton button:hover{border-color:#7864c8;color:#5541a0} [data-testid="stMetric"]{box-shadow:0 6px 20px #30205b0b} [data-testid="stChatMessage"]{border:1px solid #e5def4;border-radius:18px;padding:14px} [data-testid="stSidebar"] label{padding:5px 0} </style>''',unsafe_allow_html=True)
+db.init()
+# One-time migration preserves administrator edits and avoids restoring deleted FAQs.
+with db.connect() as c:
+    c.execute('CREATE TABLE IF NOT EXISTS migrations(version TEXT PRIMARY KEY)')
+    migrated=c.execute("SELECT 1 FROM migrations WHERE version='v2'").fetchone()
+if not migrated:
+    seed()
+    with db.connect() as c: c.execute("INSERT OR IGNORE INTO migrations VALUES('v2')")
 records=db.rows(); cats=sorted({r['category'] for r in records}); history=db.rows('SELECT * FROM history ORDER BY query_id DESC'); ratings=db.rows('SELECT * FROM feedback')
 with st.sidebar:
     st.title('🎓 CampusConnect')
     st.caption('AI • STUDENT SERVICES')
-    page=st.radio('Workspace',['Overview','Ask Assistant','Knowledge Explorer','Admin Studio','Prompt Lab','Analytics','Test Studio'],label_visibility='collapsed')
+    page=st.radio('Workspace',['Overview','Ask Assistant','Knowledge Explorer','Admin Studio','Prompt Lab','Analytics','Test Studio'],format_func=lambda x: dict(zip(['Overview','Ask Assistant','Knowledge Explorer','Admin Studio','Prompt Lab','Analytics','Test Studio'],['🏠 Overview','💬 Ask Assistant','📚 Knowledge Explorer','⚙️ Admin Studio','🧠 Prompt Lab','📊 Analytics','🧪 Test Studio']))[x],label_visibility='collapsed')
     live=st.toggle('Live model',disabled=not all(os.getenv(k) for k in ['LLM_ENDPOINT','LLM_API_KEY','LLM_MODEL']))
     st.success('SQLite connected'); st.caption('Live requested' if live else 'Mock mode · no API needed')
     st.warning('Fictional demo policies. Not official college information.')
@@ -25,17 +31,19 @@ def metrics():
     for col,(label,value) in zip(cols,[('Approved FAQs',len(records)),('Categories',len(cats)),('Questions asked',len(history)),('Answered',sum(r['status']=='Answered' for r in history))]): col.metric(label,value)
 def show_result(r):
     if r['source']: st.success(r['answer']); st.caption(f"Approved source #{r['source']['faq_id']} · {r['source']['category']} · {r['mode']}")
-    else: st.warning(r['answer'])
+    else:
+        st.warning(r['answer'])
+        if r.get('suggestions'): st.caption('Related approved questions:'); st.write(' · '.join(r['suggestions']))
     st.progress(min(1.,r['score']),text=f"Retrieval match: {r['score']:.0%} (not probability of correctness)")
     with st.expander('Inspect source and system prompt'):
         st.code(r['prompt'],language=None); st.json(r['source'] or {})
 if page=='Overview':
     hero('Your campus, connected.','Find approved answers, explore campus resources and understand how AI stays grounded.')
-    metrics(); a,b=st.columns(2)
+    metrics(); st.caption('Answer rate · '+(f"{sum(r['status']=='Answered' for r in history)/len(history):.0%}" if history else 'No questions yet')); a,b=st.columns(2)
     with a:
-        st.subheader('Knowledge coverage'); st.bar_chart(pd.Series([r['category'] for r in records]).value_counts())
+        st.subheader('Knowledge coverage'); st.bar_chart(pd.DataFrame({'Category':cats,'FAQs':[sum(r['category']==c for r in records) for c in cats]}),x='Category',y='FAQs',color='#7864C8')
     with b:
-        st.subheader('Recent activity'); st.dataframe(pd.DataFrame(history[:5],columns=['user_question','status','timestamp']),hide_index=True)
+        st.subheader('Recent activity'); st.dataframe(pd.DataFrame(history[:5],columns=['user_question','status','timestamp']).rename(columns={'user_question':'Student question','status':'Outcome','timestamp':'Time (UTC)'}),hide_index=True)
     st.info('Explore the assistant, knowledge explorer and prompt lab using the sidebar.')
 elif page=='Ask Assistant':
     hero('Ask anything about campus','Approved information. Transparent sources. No invented policies.')
@@ -49,7 +57,8 @@ elif page=='Ask Assistant':
     if q is not None:
         if not q.strip(): st.warning('Enter a question.')
         else:
-            r=answer(q,records,live=live); id=db.log(q,r); st.session_state.chat.append((q,r,id))
+            previous=st.session_state.chat[-1][1]['source'] if st.session_state.chat else None
+            r=answer(q,records,live=live,previous=previous); id=db.log(q,r); st.session_state.chat.append((q,r,id))
     for q,r,id in st.session_state.chat:
         with st.chat_message('user'): st.write(q)
         with st.chat_message('assistant'):
